@@ -156,6 +156,11 @@ def reload_javascript():
 GradioTemplateResponseOriginal = gr.routes.templates.TemplateResponse
 
 
+try:
+    import brotli
+except ImportError:
+    brotli = None
+
 COMPRESSIBLE_TYPES = (
     "text/html",
     "text/css",
@@ -168,14 +173,26 @@ COMPRESSIBLE_TYPES = (
 )
 COMPRESS_MIN_SIZE = 500
 COMPRESS_MAX_SIZE = 10 * 1024 * 1024
-# Compressed bytes for immutable static assets, keyed by (path, etag), so each
-# file is compressed once per content version instead of on every request.
+# Compressed bytes for immutable static assets, keyed by (path, etag, codec),
+# so each file is compressed once per content version instead of per request.
 _gzip_cache = {}
 _GZIP_CACHE_MAX_ENTRIES = 512
 
 
+def _compress(body, codec, cacheable):
+    if codec == "br":
+        # Densest setting for reusable static bytes; a faster quality for
+        # dynamic responses compressed on every request.
+        return brotli.compress(body, quality=11 if cacheable else 5)
+    buf = io.BytesIO()
+    with gzip.GzipFile(mode="wb", fileobj=buf, compresslevel=9, mtime=0) as f:
+        f.write(body)
+    return buf.getvalue()
+
+
 class GzipCompressionMiddleware:
-    """Gzip compressible responses. Streaming responses (SSE) are passed
+    """Compress compressible responses, preferring the densest codec the
+    client supports (brotli over gzip). Streaming responses (SSE) are passed
     through untouched so chat streaming latency is unaffected."""
 
     def __init__(self, app):
@@ -186,7 +203,14 @@ class GzipCompressionMiddleware:
             return await self.app(scope, receive, send)
 
         req_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        if "gzip" not in req_headers.get("accept-encoding", "") or "range" in req_headers:
+        accept_encoding = req_headers.get("accept-encoding", "")
+        if brotli is not None and "br" in accept_encoding:
+            codec = "br"
+        elif "gzip" in accept_encoding:
+            codec = "gzip"
+        else:
+            codec = None
+        if codec is None or "range" in req_headers:
             return await self.app(scope, receive, send)
 
         start_message = None
@@ -219,10 +243,10 @@ class GzipCompressionMiddleware:
                     return
                 etag = headers.get("etag")
                 if etag:
-                    cache_key = (scope.get("path", ""), etag)
+                    cache_key = (scope.get("path", ""), etag, codec)
                     cached = _gzip_cache.get(cache_key)
                     if cached is not None:
-                        await self._send_compressed(send, start_message, cached)
+                        await self._send_compressed(send, start_message, cached, codec)
                         passthrough = True
                         started_passthrough = True
                         return
@@ -247,30 +271,27 @@ class GzipCompressionMiddleware:
                         await send(message)
                     return
                 body = b"".join(body_chunks)
-                buf = io.BytesIO()
-                with gzip.GzipFile(mode="wb", fileobj=buf, compresslevel=9, mtime=0) as f:
-                    f.write(body)
-                compressed = buf.getvalue()
+                compressed = _compress(body, codec, cache_key is not None)
                 if len(compressed) >= len(body):
                     await send(start_message)
                     await send({"type": "http.response.body", "body": body})
                     return
                 if cache_key is not None and len(_gzip_cache) < _GZIP_CACHE_MAX_ENTRIES:
                     _gzip_cache[cache_key] = compressed
-                await self._send_compressed(send, start_message, compressed)
+                await self._send_compressed(send, start_message, compressed, codec)
                 return
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
 
     @staticmethod
-    async def _send_compressed(send, start_message, compressed):
+    async def _send_compressed(send, start_message, compressed, codec):
         headers = [
             (k, v)
             for k, v in start_message.get("headers", [])
             if k.decode("latin-1").lower() not in ("content-length", "content-encoding", "vary")
         ]
-        headers.append((b"content-encoding", b"gzip"))
+        headers.append((b"content-encoding", codec.encode("latin-1")))
         headers.append((b"content-length", str(len(compressed)).encode("latin-1")))
         headers.append((b"vary", b"Accept-Encoding"))
         await send({"type": "http.response.start", "status": start_message.get("status", 200), "headers": headers})
