@@ -38,10 +38,34 @@ def javascript_html():
     return head
 
 def css_html():
+    # Inline the shared stylesheets so first paint does not wait on one CSS
+    # round trip per file (all url() references inside them are data URIs).
     head = ""
     for cssfile in list_scripts("stylesheet", ".css"):
-        head += f'<link rel="stylesheet" property="stylesheet" href="{webpath(cssfile.path)}">'
+        with open(cssfile.path, encoding="utf8") as file:
+            head += f'<style data-source="{cssfile.filename}">{file.read()}</style>'
     return head
+
+
+_entry_css_cache = {}
+
+def inline_entry_css(body):
+    """Replace the render-blocking entry stylesheet link with its contents."""
+    import re
+    match = re.search(rb'<link rel="stylesheet"[^>]*href="\./(assets/[^"]+\.css)"[^>]*>', body)
+    if not match:
+        return body
+    rel = match.group(1).decode("utf8")
+    tag = _entry_css_cache.get(rel)
+    if tag is None:
+        path = os.path.join(os.path.dirname(gr.__file__), "templates", "frontend", *rel.split("/"))
+        try:
+            with open(path, "rb") as file:
+                tag = b"<style>" + file.read() + b"</style>"
+        except OSError:
+            tag = match.group(0)
+        _entry_css_cache[rel] = tag
+    return body.replace(match.group(0), tag, 1)
 
 def list_scripts(scriptdirname, extension):
     scripts_list = []
@@ -93,8 +117,10 @@ def boot_shell_html():
 def reload_javascript():
     js = javascript_html()
     js += '<script async type="module" src="https://cdnjs.cloudflare.com/ajax/libs/marked/15.0.6/marked.min.js"></script>'
-    js += '<script async type="module" src="https://cdnjs.cloudflare.com/ajax/libs/spin.js/4.1.2/spin.min.js"></script><link type="text/css" href="https://cdnjs.cloudflare.com/ajax/libs/spin.js/4.1.2/spin.min.css" rel="stylesheet" />'
-    js += '<script async src="https://cdnjs.cloudflare.com/ajax/libs/fancyapps-ui/5.0.36/fancybox/fancybox.umd.js"></script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/fancyapps-ui/5.0.36/fancybox/fancybox.min.css" />'
+    # Third-party stylesheets load without blocking first paint: neither the
+    # spinner nor the lightbox is needed before the app renders.
+    js += '<script async type="module" src="https://cdnjs.cloudflare.com/ajax/libs/spin.js/4.1.2/spin.min.js"></script><link type="text/css" href="https://cdnjs.cloudflare.com/ajax/libs/spin.js/4.1.2/spin.min.css" rel="stylesheet" media="print" onload="this.media=\'all\'" />'
+    js += '<script async src="https://cdnjs.cloudflare.com/ajax/libs/fancyapps-ui/5.0.36/fancybox/fancybox.umd.js"></script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/fancyapps-ui/5.0.36/fancybox/fancybox.min.css" media="print" onload="this.media=\'all\'" />'
     
     meta = """
         <meta name="apple-mobile-web-app-title" content="川虎 Chat">
@@ -114,6 +140,7 @@ def reload_javascript():
 
     def template_response(*args, **kwargs):
         res = GradioTemplateResponseOriginal(*args, **kwargs)
+        res.body = inline_entry_css(res.body)
         res.body = res.body.replace(b'</head>', f'{meta}{js}</head>'.encode("utf8"))
         # res.body = res.body.replace(b'</head>', f'{js}</head>'.encode("utf8"))
         res.body = res.body.replace(b'</body>', f'{boot_shell}{css}</body>'.encode("utf8"))
