@@ -63,6 +63,21 @@ def css_html():
     return head
 
 
+def externalize_config(body):
+    """Strip the inlined boot config so the client fetches it from the config
+    endpoint instead: the document shrinks by hundreds of KB and parses long
+    before the app needs the config. Only safe when auth is off, because the
+    config endpoint requires a session once auth is enabled."""
+    import re
+    try:
+        from .config import authflag
+    except Exception:
+        return body
+    if authflag:
+        return body
+    return re.sub(rb'<script>window\.gradio_config = .*?</script>', b'', body, count=1, flags=re.S)
+
+
 _entry_css_cache = {}
 
 def inline_entry_css(body):
@@ -156,6 +171,7 @@ def reload_javascript():
 
     def template_response(*args, **kwargs):
         res = GradioTemplateResponseOriginal(*args, **kwargs)
+        res.body = externalize_config(res.body)
         res.body = inline_entry_css(res.body)
         res.body = res.body.replace(b'</head>', f'{meta}{js}</head>'.encode("utf8"))
         # res.body = res.body.replace(b'</head>', f'{js}</head>'.encode("utf8"))
