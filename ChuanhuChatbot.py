@@ -801,6 +801,7 @@ demo.title = i18n("川虎Chat 🚀")
 
 if __name__ == "__main__":
     reload_javascript()
+    setup_http_compression()
     setup_wizard()
     _allowed_paths = ["web_assets"]
     if config.midjourney_temp_folder:

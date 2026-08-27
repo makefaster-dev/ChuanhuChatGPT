@@ -1,5 +1,7 @@
 
 from collections import namedtuple
+import gzip
+import io
 import os
 import gradio as gr
 
@@ -83,3 +85,136 @@ def reload_javascript():
     gr.routes.templates.TemplateResponse = template_response
 
 GradioTemplateResponseOriginal = gr.routes.templates.TemplateResponse
+
+
+COMPRESSIBLE_TYPES = (
+    "text/html",
+    "text/css",
+    "text/javascript",
+    "application/javascript",
+    "application/json",
+    "application/manifest+json",
+    "image/svg+xml",
+    "text/plain",
+)
+COMPRESS_MIN_SIZE = 500
+COMPRESS_MAX_SIZE = 10 * 1024 * 1024
+# Compressed bytes for immutable static assets, keyed by (path, etag), so each
+# file is compressed once per content version instead of on every request.
+_gzip_cache = {}
+_GZIP_CACHE_MAX_ENTRIES = 512
+
+
+class GzipCompressionMiddleware:
+    """Gzip compressible responses. Streaming responses (SSE) are passed
+    through untouched so chat streaming latency is unaffected."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        req_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        if "gzip" not in req_headers.get("accept-encoding", "") or "range" in req_headers:
+            return await self.app(scope, receive, send)
+
+        start_message = None
+        body_chunks = []
+        buffering = False
+        passthrough = False
+        started_passthrough = False
+        cache_key = None
+
+        def headers_of(message):
+            return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in message.get("headers", [])}
+
+        async def send_wrapper(message):
+            nonlocal start_message, buffering, passthrough, started_passthrough, cache_key
+            if message["type"] == "http.response.start":
+                start_message = message
+                headers = headers_of(message)
+                ctype = headers.get("content-type", "").split(";")[0].strip()
+                clen = headers.get("content-length")
+                too_big = clen is not None and int(clen) > COMPRESS_MAX_SIZE
+                too_small = clen is not None and int(clen) < COMPRESS_MIN_SIZE
+                if (
+                    message.get("status", 200) != 200
+                    or "content-encoding" in headers
+                    or ctype not in COMPRESSIBLE_TYPES
+                    or too_big
+                    or too_small
+                ):
+                    passthrough = True
+                    return
+                etag = headers.get("etag")
+                if etag:
+                    cache_key = (scope.get("path", ""), etag)
+                    cached = _gzip_cache.get(cache_key)
+                    if cached is not None:
+                        await self._send_compressed(send, start_message, cached)
+                        passthrough = True
+                        started_passthrough = True
+                        return
+                buffering = True
+                return
+            if message["type"] == "http.response.body":
+                if passthrough:
+                    if not started_passthrough:
+                        started_passthrough = True
+                        await send(start_message)
+                    await send(message)
+                    return
+                body_chunks.append(message.get("body", b""))
+                if message.get("more_body"):
+                    if sum(len(c) for c in body_chunks) > COMPRESS_MAX_SIZE:
+                        # Too large to buffer: fall back to passing it through.
+                        passthrough = True
+                        started_passthrough = True
+                        await send(start_message)
+                        for chunk in body_chunks[:-1]:
+                            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                        await send(message)
+                    return
+                body = b"".join(body_chunks)
+                buf = io.BytesIO()
+                with gzip.GzipFile(mode="wb", fileobj=buf, compresslevel=9, mtime=0) as f:
+                    f.write(body)
+                compressed = buf.getvalue()
+                if len(compressed) >= len(body):
+                    await send(start_message)
+                    await send({"type": "http.response.body", "body": body})
+                    return
+                if cache_key is not None and len(_gzip_cache) < _GZIP_CACHE_MAX_ENTRIES:
+                    _gzip_cache[cache_key] = compressed
+                await self._send_compressed(send, start_message, compressed)
+                return
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+    @staticmethod
+    async def _send_compressed(send, start_message, compressed):
+        headers = [
+            (k, v)
+            for k, v in start_message.get("headers", [])
+            if k.decode("latin-1").lower() not in ("content-length", "content-encoding", "vary")
+        ]
+        headers.append((b"content-encoding", b"gzip"))
+        headers.append((b"content-length", str(len(compressed)).encode("latin-1")))
+        headers.append((b"vary", b"Accept-Encoding"))
+        await send({"type": "http.response.start", "status": start_message.get("status", 200), "headers": headers})
+        await send({"type": "http.response.body", "body": compressed})
+
+
+def setup_http_compression():
+    """Register the compression middleware on the FastAPI app gradio creates."""
+    original_create_app = gr.routes.App.create_app
+
+    def create_app_with_compression(*args, **kwargs):
+        app = original_create_app(*args, **kwargs)
+        app.add_middleware(GzipCompressionMiddleware)
+        return app
+
+    gr.routes.App.create_app = staticmethod(create_app_with_compression)
