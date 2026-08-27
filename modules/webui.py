@@ -29,10 +29,26 @@ def webpath(fn):
 
 ScriptFile = namedtuple("ScriptFile", ["basedir", "filename", "path"])
 
+_merged_js = {}
+
+def merged_javascript():
+    """All custom scripts concatenated (in the same sorted order they were
+    previously loaded in) so boot pays one request instead of one per file."""
+    if not _merged_js:
+        import hashlib
+        parts = []
+        for script in list_scripts("javascript", ".js"):
+            with open(script.path, encoding="utf8") as file:
+                parts.append(f"// source: {script.filename}\n" + file.read())
+        body = "\n;\n".join(parts).encode("utf8")
+        _merged_js["body"] = body
+        _merged_js["etag"] = hashlib.md5(body).hexdigest()
+    return _merged_js
+
+
 def javascript_html():
-    head = ""
-    for script in list_scripts("javascript", ".js"):
-        head += f'<script type="text/javascript" src="{webpath(script.path)}"></script>\n'
+    merged = merged_javascript()
+    head = f'<script type="text/javascript" src="/chuanhu-boot.js?{merged["etag"]}"></script>\n'
     for script in list_scripts("javascript", ".mjs"):
         head += f'<script type="module" src="{webpath(script.path)}"></script>\n'
     return head
@@ -303,7 +319,19 @@ def setup_http_compression():
     original_create_app = gr.routes.App.create_app
 
     def create_app_with_compression(*args, **kwargs):
+        from starlette.responses import Response
+
         app = original_create_app(*args, **kwargs)
+
+        @app.get("/chuanhu-boot.js")
+        async def chuanhu_boot_js():
+            merged = merged_javascript()
+            return Response(
+                content=merged["body"],
+                media_type="text/javascript",
+                headers={"etag": f'"{merged["etag"]}"'},
+            )
+
         app.add_middleware(GzipCompressionMiddleware)
         return app
 
