@@ -48,7 +48,10 @@ def merged_javascript():
 
 def javascript_html():
     merged = merged_javascript()
-    head = f'<script type="text/javascript" src="/chuanhu-boot.js?{merged["etag"]}"></script>\n'
+    # Deferred: parsing (and first paint) no longer waits on the script, and
+    # it still executes before DOMContentLoaded, which is what the custom
+    # scripts key their initialization on.
+    head = f'<script type="text/javascript" src="/chuanhu-boot.js?{merged["etag"]}" defer></script>\n'
     for script in list_scripts("javascript", ".mjs"):
         head += f'<script type="module" src="{webpath(script.path)}"></script>\n'
     return head
