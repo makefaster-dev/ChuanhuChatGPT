@@ -79,10 +79,11 @@ def reload_javascript():
         res.body = res.body.replace(b'</head>', f'{meta}{js}</head>'.encode("utf8"))
         # res.body = res.body.replace(b'</head>', f'{js}</head>'.encode("utf8"))
         res.body = res.body.replace(b'</body>', f'{css}</body>'.encode("utf8"))
-        # Short freshness window: repeat visits within a minute reuse the
-        # cached document without a revalidation round trip.
-        res.headers["Cache-Control"] = "private, max-age=60"
         res.init_headers()
+        # Short freshness window: repeat visits within a minute reuse the
+        # cached document without a revalidation round trip. Set after
+        # init_headers(), which rebuilds the header list.
+        res.headers["Cache-Control"] = "private, max-age=60"
         return res
 
     gr.routes.templates.TemplateResponse = template_response
