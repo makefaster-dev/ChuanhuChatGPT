@@ -53,6 +53,43 @@ def list_scripts(scriptdirname, extension):
     return scripts_list
 
 
+def boot_shell_html():
+    """A static copy of the chatbot placeholder header, painted from the HTML
+    document itself so the largest text is on screen long before the app
+    bundle mounts. Removed as soon as the app renders."""
+    slogan, logo = "", ""
+    try:
+        from .presets import MODEL_METADATA, MODELS, DEFAULT_MODEL
+        placeholder = MODEL_METADATA.get(MODELS[DEFAULT_MODEL], {}).get("placeholder", {})
+        slogan = placeholder.get("slogan", "") or ""
+        logo = placeholder.get("logo", "") or ""
+    except Exception:
+        return ""
+    if not slogan:
+        return ""
+    img = (
+        f'<img src="/{logo}" alt="" style="width:72px;height:72px;margin:20px auto;border-radius:8px;display:block;" />'
+        if logo else ""
+    )
+    return (
+        '<style>#boot-shell{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;'
+        'background:var(--bg,#fff);color:var(--col,#1f2937);}'
+        '@media (prefers-color-scheme: dark){#boot-shell{background:var(--bg-dark,#0b0f19);color:var(--col-dark,#f3f4f6);}}'
+        '#boot-shell h1{font-size:1.7em;font-weight:600;text-align:center;margin:20px;'
+        "font-family:'Montserrat',ui-sans-serif,system-ui,sans-serif;}</style>"
+        f'<div id="boot-shell"><div style="text-align:center;">{img}<h1>{slogan}</h1></div></div>'
+        '<script>(function(){var s=document.getElementById("boot-shell");if(!s)return;'
+        'function rm(){if(s&&s.parentNode){s.parentNode.removeChild(s);}s=null;}'
+        'function deferRm(){requestAnimationFrame(function(){requestAnimationFrame(rm);});}'
+        'var a=document.querySelector("gradio-app");'
+        'if(a){a.addEventListener("render",deferRm);}'
+        'var mo=new MutationObserver(function(){'
+        'if(document.querySelector("#chatbot-placeholder-pl,#chuanhu-chatbot,.gradio-container .form")){mo.disconnect();deferRm();}});'
+        'mo.observe(a||document.body,{childList:true,subtree:true});'
+        'setTimeout(rm,20000);})();</script>'
+    )
+
+
 def reload_javascript():
     js = javascript_html()
     js += '<script async type="module" src="https://cdnjs.cloudflare.com/ajax/libs/marked/15.0.6/marked.min.js"></script>'
@@ -73,12 +110,13 @@ def reload_javascript():
         <link rel="manifest" href="/file=web_assets/manifest.json" crossorigin="use-credentials">
     """
     css = css_html()
+    boot_shell = boot_shell_html()
 
     def template_response(*args, **kwargs):
         res = GradioTemplateResponseOriginal(*args, **kwargs)
         res.body = res.body.replace(b'</head>', f'{meta}{js}</head>'.encode("utf8"))
         # res.body = res.body.replace(b'</head>', f'{js}</head>'.encode("utf8"))
-        res.body = res.body.replace(b'</body>', f'{css}</body>'.encode("utf8"))
+        res.body = res.body.replace(b'</body>', f'{boot_shell}{css}</body>'.encode("utf8"))
         res.init_headers()
         # Short freshness window: repeat visits within a minute reuse the
         # cached document without a revalidation round trip. Set after
